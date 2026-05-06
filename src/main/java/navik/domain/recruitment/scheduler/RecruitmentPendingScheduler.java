@@ -7,6 +7,7 @@ import java.util.Map;
 
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -48,6 +49,8 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	@Value("${spring.data.redis.stream.recruitment.consumer-group-name}")
 	private String consumerGroupName;
 	private String consumerName;
+	@Value("${spring.data.redis.stream.recruitment.pending-threshold}")
+	private int pendingThreshold;
 
 	@Override
 	public void afterPropertiesSet() throws Exception {
@@ -58,7 +61,7 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	/**
 	 * 지정된 주기로 Pending 메시지를 재처리 시도합니다.
 	 */
-	@Scheduled(fixedRate = 60000)
+	@Scheduled(fixedRate = 10000)
 	public void retryPendingMessage() {
 
 		// 1. 그룹 내 pending 메시지 요약본 조회
@@ -85,7 +88,7 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 			String recordId = pendingMessage.getId().getValue();
 
 			// 처리 시간 상한을 대략 30초로 잡고, 동시에 적재하려는 경우 처리
-			if (pendingMessage.getElapsedTimeSinceLastDelivery().toSeconds() < 30) {
+			if (pendingMessage.getElapsedTimeSinceLastDelivery().toSeconds() < pendingThreshold) {
 				continue;
 			}
 
