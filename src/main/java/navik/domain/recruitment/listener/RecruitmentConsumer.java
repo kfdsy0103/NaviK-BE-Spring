@@ -130,6 +130,7 @@ public class RecruitmentConsumer
 				if ("DONE".equals(currentStatus)) {
 					log.info("[RecruitmentConsumer] 이미 처리 완료된 공고입니다. (ACK 유실 방지)");
 					redisTemplate.opsForStream().acknowledge(receivedStreamKey, consumerGroupName, recordId);
+					redisTemplate.opsForStream().delete(receivedStreamKey, recordId); // record는 적재하는데에만 쓰이므로 바로 xdel
 				} else if (currentStatus == null) {
 					log.warn("[RecruitmentConsumer] 락 키가 만료/삭제되었습니다. PEL 재처리 대기.");
 				} else {
@@ -141,9 +142,12 @@ public class RecruitmentConsumer
 			try {
 				log.info("[RecruitmentConsumer] 채용 공고 적재 시작: {}", recruitmentDTO.getPostId());
 				recruitmentCommandService.saveRecruitment(recruitmentDTO);
-				redisTemplate.opsForValue().set(duplicateCheckKey, "DONE", Duration.ofDays(1));
+
 				redisTemplate.opsForStream().acknowledge(receivedStreamKey, consumerGroupName, recordId);
+				redisTemplate.opsForStream().delete(receivedStreamKey, recordId); // record는 적재하는데에만 쓰이므로 바로 xdel
+				redisTemplate.opsForValue().set(duplicateCheckKey, "DONE", Duration.ofDays(1));
 				redisTemplate.delete(RETRY_COUNT_KEY + recordId);
+
 				log.info("[RecruitmentConsumer] 채용 공고 적재 완료");
 			} catch (Exception e) {
 				log.warn("[RecruitmentConsumer] 채용 공고 적재 실패로 락 해제");
