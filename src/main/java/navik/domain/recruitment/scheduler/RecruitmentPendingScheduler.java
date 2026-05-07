@@ -3,9 +3,11 @@ package navik.domain.recruitment.scheduler;
 import java.net.InetAddress;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -22,7 +24,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import navik.domain.recruitment.entity.DeadRecruitment;
+import navik.domain.recruitment.enums.DeadLetter;
 import navik.domain.recruitment.listener.RecruitmentConsumer;
+import navik.domain.recruitment.repository.deadRecruitment.DeadRecruitmentRepository;
 
 @Slf4j
 @Component
@@ -37,12 +42,15 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	private final RedisTemplate<String, Object> redisTemplate;
 	private final ObjectMapper objectMapper;
 	private final RecruitmentConsumer recruitmentConsumer;
+	private final DeadRecruitmentRepository deadRecruitmentRepository;
 
 	@Value("${spring.data.redis.stream.recruitment.key}")
 	private String streamKey;
 	@Value("${spring.data.redis.stream.recruitment.consumer-group-name}")
 	private String consumerGroupName;
 	private String consumerName;
+	@Value("${spring.data.redis.stream.recruitment.pending-threshold}")
+	private int pendingThreshold;
 
 	@Override
 	public void afterPropertiesSet() throws Exception {
@@ -53,7 +61,7 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	/**
 	 * 지정된 주기로 Pending 메시지를 재처리 시도합니다.
 	 */
-	@Scheduled(fixedRate = 60000)
+	@Scheduled(fixedRate = 10000)
 	public void retryPendingMessage() {
 
 		// 1. 그룹 내 pending 메시지 요약본 조회
@@ -79,18 +87,48 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 		for (PendingMessage pendingMessage : pendingMessages) {
 			String recordId = pendingMessage.getId().getValue();
 
-			// Consumer와 동시 처리 문제 방지
-			if (pendingMessage.getElapsedTimeSinceLastDelivery().toMinutes() < 1) {
+			// 처리 시간 상한을 대략 30초로 잡고, 동시에 적재하려는 경우 처리
+			if (pendingMessage.getElapsedTimeSinceLastDelivery().toSeconds() < pendingThreshold) {
 				continue;
 			}
 
 			// 처리 시도
 			try {
-				// consumer delivery 카운트 및 자체 에러 카운트 검사
+				// consumer delivery 카운트 및 자체 에러 카운트 검사 (만약 에러 정책까지 도달했다면 Dead Letter Storage)
 				if (!canProcess(pendingMessage, recordId)) {
-					redisTemplate.opsForStream().acknowledge(streamKey, consumerGroupName, recordId);
-					redisTemplate.delete(RETRY_COUNT_KEY + recordId);
-					log.info("[RecruitmentPendingScheduler] 재처리 불가능하여 강제 ACK 처리되었습니다.");
+
+					try {
+						List<MapRecord<String, Object, Object>> records = redisTemplate.opsForStream()
+							.range(streamKey, Range.closed(recordId, recordId));
+
+						if (records != null && !records.isEmpty()) {
+							MapRecord<String, Object, Object> targetRecord = records.getFirst();
+
+							ObjectRecord<String, String> objectRecord = convertRecord(targetRecord);
+							String payloadJson = objectRecord.getValue();
+							Map<Object, Object> rawMap = targetRecord.getValue();
+
+							// DeadRecruitment Entity 생성
+							DeadRecruitment deadRecruitment = DeadRecruitment.builder()
+								.postId(String.valueOf(rawMap.get("postId")))
+								.title(String.valueOf(rawMap.get("title")))
+								.companyName(String.valueOf(rawMap.get("companyName")))
+								.exception(DeadLetter.RETRY_LIMIT.getException())
+								.errorMessage(DeadLetter.RETRY_LIMIT.getErrorMessage())
+								.originalPayload(payloadJson)
+								.isResolved(false)
+								.build();
+							// DB 저장
+							deadRecruitmentRepository.save(deadRecruitment);
+						}
+					} catch (Exception e) {
+						log.error("[DeadLetter] 변환 및 저장 중 오류 발생: {}", e.getMessage());
+					} finally {
+						// Dead 관련 데이터 삭제
+						redisTemplate.opsForStream().acknowledge(streamKey, consumerGroupName, recordId);
+						redisTemplate.opsForStream().delete(streamKey, recordId);
+						redisTemplate.delete(RETRY_COUNT_KEY + recordId);
+					}
 					continue;
 				}
 
@@ -99,7 +137,7 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 					streamKey,
 					consumerGroupName,
 					consumerName,
-					Duration.ofMinutes(1),  // 전달된지 1분 이상 지난 메시지 처리 (Consumer와 동시 처리 문제 방지)
+					Duration.ofSeconds(30),
 					pendingMessage.getId()
 				);
 
