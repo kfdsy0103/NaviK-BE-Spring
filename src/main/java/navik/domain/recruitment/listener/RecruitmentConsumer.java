@@ -5,17 +5,20 @@ import static navik.domain.recruitment.scheduler.RecruitmentPendingScheduler.*;
 import java.net.InetAddress;
 import java.time.Duration;
 import java.util.Iterator;
+import java.util.List;
 
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.ObjectRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.StreamInfo;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.stream.StreamListener;
 import org.springframework.data.redis.stream.StreamMessageListenerContainer;
 import org.springframework.data.redis.stream.Subscription;
@@ -48,6 +51,7 @@ public class RecruitmentConsumer
 	private String consumerName;
 	private Subscription subscription;
 	private StreamMessageListenerContainer<String, ObjectRecord<String, String>> listenerContainer;
+	private DefaultRedisScript<Long> redisScript;
 
 	/**
 	 * Bean 생성 시 StreamMessageListenerContainer 및 Subscription 생성
@@ -59,6 +63,11 @@ public class RecruitmentConsumer
 
 		// Consumer Name 설정 (docker container id)
 		this.consumerName = InetAddress.getLocalHost().getHostName();
+
+		// Lua Clear Script
+		this.redisScript = new DefaultRedisScript<>();
+		this.redisScript.setLocation(new ClassPathResource("scripts/clear_recruitment.lua"));
+		this.redisScript.setResultType(Long.class);
 
 		// StreamMessageListenerContainer 설정
 		this.listenerContainer = StreamMessageListenerContainer.create(
@@ -128,9 +137,8 @@ public class RecruitmentConsumer
 			if (Boolean.FALSE.equals(isAcquired)) {
 				String currentStatus = (String)redisTemplate.opsForValue().get(duplicateCheckKey);
 				if ("DONE".equals(currentStatus)) {
-					log.info("[RecruitmentConsumer] 이미 처리 완료된 공고입니다. (ACK 유실 방지)");
-					redisTemplate.opsForStream().acknowledge(receivedStreamKey, consumerGroupName, recordId);
-					redisTemplate.opsForStream().delete(receivedStreamKey, recordId); // record는 적재하는데에만 쓰이므로 바로 xdel
+					log.info("[RecruitmentConsumer] 이미 처리 완료된 공고입니다. (완료되었으나 ACK가 유실된 상황을 대비합니다)");
+					cleanupRedisData(recordId);
 				} else if (currentStatus == null) {
 					log.warn("[RecruitmentConsumer] 락 키가 만료/삭제되었습니다. PEL 재처리 대기.");
 				} else {
@@ -141,12 +149,10 @@ public class RecruitmentConsumer
 
 			try {
 				log.info("[RecruitmentConsumer] 채용 공고 적재 시작: {}", recruitmentDTO.getPostId());
-				recruitmentCommandService.saveRecruitment(recruitmentDTO);
 
-				redisTemplate.opsForStream().acknowledge(receivedStreamKey, consumerGroupName, recordId);
-				redisTemplate.opsForStream().delete(receivedStreamKey, recordId); // record는 적재하는데에만 쓰이므로 바로 xdel
+				recruitmentCommandService.saveRecruitment(recruitmentDTO);
+				cleanupRedisData(recordId);
 				redisTemplate.opsForValue().set(duplicateCheckKey, "DONE", Duration.ofDays(1));
-				redisTemplate.delete(RETRY_COUNT_KEY + recordId);
 
 				log.info("[RecruitmentConsumer] 채용 공고 적재 완료");
 			} catch (Exception e) {
@@ -209,5 +215,19 @@ public class RecruitmentConsumer
 	 */
 	private void handleError(String recordId) {
 		redisTemplate.opsForValue().increment(RETRY_COUNT_KEY + recordId);
+	}
+
+	public void cleanupRedisData(String recordId) {
+		try {
+			redisTemplate.execute(
+				redisScript,
+				List.of(streamKey, RETRY_COUNT_KEY + recordId), // KEYS[1], KEYS[2]
+				consumerGroupName,                              // ARGV[1]
+				recordId                                        // ARGV[2]
+			);
+			log.info("[DeadLetter] Redis 정리 완료 : recordId={}", recordId);
+		} catch (Exception e) {
+			log.error("[DeadLetter] Redis 정리 중 오류 발생 : {}", e.getMessage());
+		}
 	}
 }
