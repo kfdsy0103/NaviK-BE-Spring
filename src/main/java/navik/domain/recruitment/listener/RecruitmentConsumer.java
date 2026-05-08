@@ -64,6 +64,11 @@ public class RecruitmentConsumer
 		// Consumer Name 설정 (docker container id)
 		this.consumerName = InetAddress.getLocalHost().getHostName();
 
+		// Lua Clear Script
+		this.redisScript = new DefaultRedisScript<>();
+		this.redisScript.setLocation(new ClassPathResource("scripts/clear_recruitment.lua"));
+		this.redisScript.setResultType(Long.class);
+
 		// StreamMessageListenerContainer 설정
 		this.listenerContainer = StreamMessageListenerContainer.create(
 			redisTemplate.getConnectionFactory(),
@@ -89,11 +94,6 @@ public class RecruitmentConsumer
 
 		// Redis listen 시작
 		this.listenerContainer.start();
-
-		// Lua Clear Script
-		this.redisScript = new DefaultRedisScript<>();
-		this.redisScript.setLocation(new ClassPathResource("scripts/clear_recruitment.lua"));
-		this.redisScript.setResultType(Long.class);
 	}
 
 	/**
