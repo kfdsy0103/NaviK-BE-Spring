@@ -7,8 +7,8 @@ import java.util.Map;
 
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ObjectRecord;
@@ -17,6 +17,7 @@ import org.springframework.data.redis.connection.stream.PendingMessages;
 import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -43,6 +44,7 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	private final ObjectMapper objectMapper;
 	private final RecruitmentConsumer recruitmentConsumer;
 	private final DeadRecruitmentRepository deadRecruitmentRepository;
+	private DefaultRedisScript<Long> redisScript;
 
 	@Value("${spring.data.redis.stream.recruitment.key}")
 	private String streamKey;
@@ -56,6 +58,11 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 	public void afterPropertiesSet() throws Exception {
 		// docker container id
 		this.consumerName = InetAddress.getLocalHost().getHostName();
+
+		// Cleanup lua
+		this.redisScript = new DefaultRedisScript<>();
+		this.redisScript.setLocation(new ClassPathResource("scripts/clear_recruitment.lua"));
+		this.redisScript.setResultType(Long.class);
 	}
 
 	/**
@@ -125,9 +132,10 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 						log.error("[DeadLetter] 변환 및 저장 중 오류 발생: {}", e.getMessage());
 					} finally {
 						// Dead 관련 데이터 삭제
-						redisTemplate.opsForStream().acknowledge(streamKey, consumerGroupName, recordId);
-						redisTemplate.opsForStream().delete(streamKey, recordId);
-						redisTemplate.delete(RETRY_COUNT_KEY + recordId);
+						// redisTemplate.opsForStream().acknowledge(streamKey, consumerGroupName, recordId);
+						// redisTemplate.opsForStream().delete(streamKey, recordId);
+						// redisTemplate.delete(RETRY_COUNT_KEY + recordId);
+						cleanupRedisData(recordId);
 					}
 					continue;
 				}
@@ -155,6 +163,20 @@ public class RecruitmentPendingScheduler implements InitializingBean {
 				redisTemplate.opsForValue().increment(RETRY_COUNT_KEY + recordId);
 				log.info("[RecruitmentPendingScheduler] 재시도 처리 중 에러 발생 ErrorCount++");
 			}
+		}
+	}
+
+	public void cleanupRedisData(String recordId) {
+		try {
+			redisTemplate.execute(
+				redisScript,
+				List.of(streamKey, RETRY_COUNT_KEY + recordId), // KEYS[1], KEYS[2]
+				consumerGroupName,                              // ARGV[1]
+				recordId                                        // ARGV[2]
+			);
+			log.info("[DeadLetter] Redis 정리 완료 : recordId={}", recordId);
+		} catch (Exception e) {
+			log.error("[DeadLetter] Redis 정리 중 오류 발생 : {}", e.getMessage());
 		}
 	}
 
